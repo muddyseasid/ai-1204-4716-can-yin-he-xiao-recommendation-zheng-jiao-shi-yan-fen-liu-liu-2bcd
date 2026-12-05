@@ -101,6 +101,7 @@ class MutexArbiterService:
             matched_rule_type=matched_rule_type,
             candidate_rule_ids=candidate_ids,
             reason_code=reason_code,
+            request_ts=int(ctx.request_ts or 0),
         )
         if persist_receipt:
             self._store.record_assignment_receipt(receipt.to_dict())

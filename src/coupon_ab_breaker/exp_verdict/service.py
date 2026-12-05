@@ -16,6 +16,7 @@ from coupon_ab_breaker.layer_topology.service import LayerTopologyService
 from coupon_ab_breaker.mutex_arbiter.contracts import TrafficContext
 from coupon_ab_breaker.mutex_arbiter.service import MutexArbiterService
 from coupon_ab_breaker.ortho_hasher.service import OrthoHasherService
+from coupon_ab_breaker.ramp_rollout.service import RampRolloutService
 from coupon_ab_breaker.srm_watchdog.service import SRMWatchdogService
 
 
@@ -32,6 +33,7 @@ class ExpVerdictService:
         srm_service: SRMWatchdogService | None = None,
         cuped_service: CupedEstimatorService | None = None,
         breaker_service: BreakerControllerService | None = None,
+        ramp_service: RampRolloutService | None = None,
     ) -> None:
         self._store = store
         self._policy = policy if policy is not None else load_policy()
@@ -41,6 +43,14 @@ class ExpVerdictService:
         self._srm = srm_service or SRMWatchdogService(store, self._policy)
         self._cuped = cuped_service or CupedEstimatorService(store, self._policy)
         self._breaker = breaker_service or BreakerControllerService(store, self._policy)
+        self._ramp = ramp_service or RampRolloutService(
+            store,
+            self._policy,
+            topology_service=self._topology,
+            hasher_service=self._hasher,
+            arbiter_service=self._arbiter,
+            srm_service=self._srm,
+        )
 
     def evaluate_and_issue_verdict(
         self,
@@ -59,6 +69,11 @@ class ExpVerdictService:
         target_exp = experiment_id or (
             layer.allocations[0].experiment_id if layer.allocations else "unknown"
         )
+
+        # Safety net (TRAP-57): any verdict still VALID against an older ratio version
+        # is invalidated before a fresh conclusion is synthesized, regardless of which
+        # entry point advanced the layer version. The ramp publish path does this too.
+        self._store.mark_verdicts_superseded(layer_id=layer_id, new_version=layer.version)
 
         srm_report = self._srm.evaluate_layer_from_store(layer_id=layer_id, experiment_id=target_exp)
         cuped_report = self._cuped.evaluate_layer_from_store(
@@ -87,11 +102,13 @@ class ExpVerdictService:
                 self._arbiter.assign_traffic(ctx, persist_receipt=True)
 
         receipts = self._store.list_assignment_receipts(layer_id=layer_id)
+        ramp_audit = self._ramp.reconcile_ramp(layer_id=layer_id, experiment_id=target_exp)
         reconciliation = reconcile_layer_state(
             layer=layer,
             experiment_id=target_exp,
             breaker=breaker_snap,
             receipts=receipts,
+            ramp_audit=ramp_audit,
         )
         verdict = synthesize_verdict(
             layer=layer,
@@ -100,6 +117,7 @@ class ExpVerdictService:
             srm_report=srm_report,
             cuped_report=cuped_report,
             reconciliation=reconciliation,
+            ramp_audit=ramp_audit,
         )
         if persist_verdict:
             self._store.save_verdict_ledger(verdict.to_dict())

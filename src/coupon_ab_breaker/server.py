@@ -21,6 +21,7 @@ from coupon_ab_breaker.exp_verdict import ExpVerdictService
 from coupon_ab_breaker.layer_topology import LayerTopologyService
 from coupon_ab_breaker.mutex_arbiter import MutexArbiterService, TrafficContext
 from coupon_ab_breaker.ortho_hasher import OrthoHasherService
+from coupon_ab_breaker.ramp_rollout import RampRolloutService
 from coupon_ab_breaker.srm_watchdog import SRMWatchdogService
 
 API_ROUTES: tuple[dict[str, str], ...] = (
@@ -29,13 +30,21 @@ API_ROUTES: tuple[dict[str, str], ...] = (
     {"method": "GET", "path": "/api/layers", "summary": "List orthogonal layers and topology audit"},
     {"method": "POST", "path": "/api/layers", "summary": "Register or update layer with optimistic lock"},
     {"method": "POST", "path": "/api/rules", "summary": "Register targeting/mutex override rules"},
-    {"method": "POST", "path": "/api/assign", "summary": "Assign dining traffic request to variant"},
+    {"method": "POST", "path": "/api/assign", "summary": "Assign dining traffic request to variant with cohort/switch receipts"},
     {"method": "POST", "path": "/api/events", "summary": "Ingest timestamped redemption/exposure logs"},
     {"method": "POST", "path": "/api/evaluate", "summary": "Evaluate SRM chi-square and PIT CUPED/IPS"},
     {"method": "GET", "path": "/api/breaker/<layer_id>", "summary": "Inspect circuit breaker snapshot"},
     {"method": "POST", "path": "/api/breaker/transition", "summary": "Transition breaker state with lock"},
     {"method": "POST", "path": "/api/verdict", "summary": "Enforce breaker and issue reconciled verdict"},
     {"method": "GET", "path": "/api/verdicts", "summary": "List persisted auditable verdict ledgers"},
+    {"method": "POST", "path": "/api/ramp/publish", "summary": "Publish a versioned ramp ratio round, invalidate old verdicts"},
+    {"method": "POST", "path": "/api/ramp/assign", "summary": "Cohort-aware assignment with group-switch receipt"},
+    {"method": "GET", "path": "/api/ramp/versions", "summary": "List immutable ratio-version snapshots"},
+    {"method": "GET", "path": "/api/ramp/cohorts", "summary": "List enrollment cohorts pinned to ratio versions"},
+    {"method": "GET", "path": "/api/ramp/switches", "summary": "List ratio-driven group-switch receipts with timestamps"},
+    {"method": "POST", "path": "/api/ramp/srm", "summary": "Cohort/version-stratified SRM against enrollment ratios"},
+    {"method": "GET", "path": "/api/ramp/reconcile", "summary": "Reconcile versions, receipts, switches, segments, verdicts"},
+    {"method": "POST", "path": "/api/ramp/attribute", "summary": "Project events onto half-open arm segments"},
 )
 
 
@@ -51,6 +60,14 @@ class AppContainer:
         self.srm = SRMWatchdogService(self.store, self.policy)
         self.cuped = CupedEstimatorService(self.store, self.policy)
         self.breaker = BreakerControllerService(self.store, self.policy)
+        self.ramp = RampRolloutService(
+            self.store,
+            self.policy,
+            topology_service=self.topology,
+            hasher_service=self.hasher,
+            arbiter_service=self.arbiter,
+            srm_service=self.srm,
+        )
         self.verdict = ExpVerdictService(
             self.store,
             self.policy,
@@ -60,6 +77,7 @@ class AppContainer:
             self.srm,
             self.cuped,
             self.breaker,
+            self.ramp,
         )
 
     def close(self) -> None:
@@ -126,13 +144,115 @@ def dispatch_request(
                 merchant_tier=str(payload.get("merchant_tier", "")),
                 crowd_tags=tuple(str(t) for t in payload.get("crowd_tags", [])),
             )
-            receipt = container.arbiter.assign_traffic(
+            outcome = container.ramp.assign_cohort(
                 ctx, persist_receipt=bool(payload.get("persist_receipt", True))
             )
             return HTTPStatus.OK, {
-                "receipt": receipt.to_dict(),
+                "receipt": outcome.receipt.to_dict(),
+                "cohort": outcome.cohort.to_dict(),
+                "switch": outcome.switch.to_dict() if outcome.switch is not None else None,
                 "cache_stats": container.hasher.cache_stats().to_dict(),
             }
+
+        if verb == "POST" and path == "/api/ramp/assign":
+            payload = _parse_json_body(body_bytes)
+            ctx = TrafficContext(
+                request_id=str(payload.get("request_id", "ramp_api_req")),
+                user_id=str(payload["user_id"]),
+                layer_id=str(payload["layer_id"]),
+                request_ts=int(payload.get("request_ts", 1735693200)),
+                city_id=str(payload.get("city_id", "")),
+                merchant_tier=str(payload.get("merchant_tier", "")),
+                crowd_tags=tuple(str(t) for t in payload.get("crowd_tags", [])),
+            )
+            outcome = container.ramp.assign_cohort(ctx)
+            return HTTPStatus.OK, {
+                "receipt": outcome.receipt.to_dict(),
+                "cohort": outcome.cohort.to_dict(),
+                "switch": outcome.switch.to_dict() if outcome.switch is not None else None,
+                "arm_state": outcome.arm_state,
+            }
+
+        if verb == "POST" and path == "/api/ramp/publish":
+            payload = _parse_json_body(body_bytes)
+            outcome = container.ramp.publish_ratio_version(
+                payload,
+                ramp_round=payload.get("ramp_round"),
+                reason=str(payload.get("reason", "RAMP_SCALE_PUBLISH")),
+                change_kind=payload.get("change_kind"),
+                effective_ts=(
+                    int(payload["effective_ts"]) if payload.get("effective_ts") is not None else None
+                ),
+                now_ts=int(payload["now_ts"]) if payload.get("now_ts") is not None else None,
+                note=str(payload.get("note", "")),
+            )
+            return HTTPStatus.OK, outcome.to_dict()
+
+        if verb == "GET" and path == "/api/ramp/versions":
+            layer_id = query.get("layer_id", [None])[0]
+            if not layer_id:
+                raise ValueError("missing required query parameter: layer_id")
+            return HTTPStatus.OK, {
+                "layer_id": layer_id,
+                "versions": [snap.to_dict() for snap in container.ramp.list_ratio_versions(layer_id)],
+            }
+
+        if verb == "GET" and path == "/api/ramp/cohorts":
+            layer_id = query.get("layer_id", [None])[0]
+            if not layer_id:
+                raise ValueError("missing required query parameter: layer_id")
+            return HTTPStatus.OK, {
+                "layer_id": layer_id,
+                "cohorts": container.ramp.list_cohorts(layer_id),
+            }
+
+        if verb == "GET" and path == "/api/ramp/switches":
+            layer_id = query.get("layer_id", [None])[0]
+            if not layer_id:
+                raise ValueError("missing required query parameter: layer_id")
+            user_id = query.get("user_id", [None])[0]
+            return HTTPStatus.OK, {
+                "layer_id": layer_id,
+                "switches": container.ramp.list_switches(layer_id, user_id=user_id),
+            }
+
+        if verb == "POST" and path == "/api/ramp/srm":
+            payload = _parse_json_body(body_bytes)
+            layer_id = str(payload["layer_id"])
+            experiment_id = payload.get("experiment_id")
+            alpha = payload.get("alpha")
+            min_sample = payload.get("min_sample")
+            source = str(payload.get("source", "cohort")).lower()
+            if source == "events":
+                report = container.srm.evaluate_layer_from_store(
+                    layer_id,
+                    experiment_id,
+                    alpha=(float(alpha) if alpha is not None else None),
+                    min_sample=(int(min_sample) if min_sample is not None else None),
+                )
+                return HTTPStatus.OK, {"srm": report.to_dict()}
+            cohort_report = container.ramp.evaluate_cohort_srm(
+                layer_id,
+                experiment_id,
+                alpha=(float(alpha) if alpha is not None else None),
+                min_sample=(int(min_sample) if min_sample is not None else None),
+            )
+            return HTTPStatus.OK, {"cohort_srm": cohort_report.to_dict()}
+
+        if verb == "GET" and path == "/api/ramp/reconcile":
+            layer_id = query.get("layer_id", [None])[0]
+            if not layer_id:
+                raise ValueError("missing required query parameter: layer_id")
+            experiment_id = query.get("experiment_id", [None])[0]
+            audit = container.ramp.reconcile_ramp(layer_id, experiment_id)
+            return HTTPStatus.OK, {"ramp_reconciliation": audit.to_dict()}
+
+        if verb == "POST" and path == "/api/ramp/attribute":
+            payload = _parse_json_body(body_bytes)
+            attribution = container.ramp.attribute_event_ledger(
+                str(payload["layer_id"]), payload.get("experiment_id")
+            )
+            return HTTPStatus.OK, attribution
 
         if verb == "POST" and path == "/api/events":
             payload = _parse_json_body(body_bytes)

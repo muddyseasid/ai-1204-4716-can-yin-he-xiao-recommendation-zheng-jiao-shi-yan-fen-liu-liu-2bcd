@@ -22,6 +22,9 @@ class ReconciliationAudit:
     breaker_propagation_ok: bool
     reconciliation_ok: bool
     findings: tuple[str, ...]
+    ramp_switch_count: int = 0
+    ramp_reconciliation_ok: bool = True
+    ramp_findings: tuple[str, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -37,6 +40,9 @@ class ReconciliationAudit:
             "breaker_propagation_ok": self.breaker_propagation_ok,
             "reconciliation_ok": self.reconciliation_ok,
             "findings": list(self.findings),
+            "ramp_switch_count": self.ramp_switch_count,
+            "ramp_reconciliation_ok": self.ramp_reconciliation_ok,
+            "ramp_findings": list(self.ramp_findings),
         }
 
 
@@ -63,6 +69,7 @@ class ExperimentVerdict:
     reconciliation: ReconciliationAudit
     audit_checksum: str
     summary: str
+    ramp_reconciliation: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -85,4 +92,5 @@ class ExperimentVerdict:
             "reconciliation": self.reconciliation.to_dict(),
             "audit_checksum": self.audit_checksum,
             "summary": self.summary,
+            "ramp_reconciliation": self.ramp_reconciliation,
         }

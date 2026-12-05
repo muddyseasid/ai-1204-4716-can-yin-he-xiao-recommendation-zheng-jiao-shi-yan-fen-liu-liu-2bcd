@@ -22,9 +22,20 @@ def reconcile_layer_state(
     experiment_id: str,
     breaker: BreakerSnapshot,
     receipts: Iterable[dict[str, Any]],
+    ramp_audit: Any | None = None,
 ) -> ReconciliationAudit:
-    """Audit bucket conservation, version alignment, and OPEN-breaker control fallback."""
+    """Audit bucket conservation, version alignment, OPEN-breaker fallback, and ramp chains."""
     findings: list[str] = []
+    ramp_findings: tuple[str, ...] = ()
+    ramp_ok = True
+    ramp_switch_count = 0
+    if ramp_audit is not None:
+        ramp_ok = bool(getattr(ramp_audit, "reconciliation_ok", True))
+        ramp_switch_count = int(getattr(ramp_audit, "switch_count", 0))
+        ramp_findings = tuple(getattr(ramp_audit, "findings", ()))
+        if not ramp_ok:
+            findings.extend(f"ramp reconciliation: {item}" for item in ramp_findings[:5])
+
     bucket_total = sum(alloc.bucket_count for alloc in layer.allocations)
     sorted_allocs = sorted(layer.allocations, key=lambda a: (a.start_bucket, a.end_bucket))
 
@@ -77,7 +88,9 @@ def reconcile_layer_state(
             )
 
     breaker_propagation_ok = open_violations == 0
-    reconciliation_ok = bucket_conservation_ok and breaker_propagation_ok
+    reconciliation_ok = (
+        bucket_conservation_ok and breaker_propagation_ok and ramp_ok
+    )
 
     return ReconciliationAudit(
         layer_id=layer.layer_id,
@@ -92,6 +105,9 @@ def reconcile_layer_state(
         breaker_propagation_ok=breaker_propagation_ok,
         reconciliation_ok=reconciliation_ok,
         findings=tuple(findings),
+        ramp_switch_count=ramp_switch_count,
+        ramp_reconciliation_ok=ramp_ok,
+        ramp_findings=ramp_findings,
     )
 
 
@@ -103,6 +119,7 @@ def synthesize_verdict(
     srm_report: SRMReport,
     cuped_report: CupedEstimateReport,
     reconciliation: ReconciliationAudit,
+    ramp_audit: Any | None = None,
 ) -> ExperimentVerdict:
     """Combine SRM, CUPED/IPS, breaker state, and reconciliation into an auditable verdict."""
     if not reconciliation.reconciliation_ok:
@@ -157,6 +174,12 @@ def synthesize_verdict(
         "cuped_uplift": cuped_report.cuped_uplift,
         "ips_uplift": cuped_report.ips_report.ips_uplift,
         "reconciliation_ok": reconciliation.reconciliation_ok,
+        "ramp_reconciliation_ok": (
+            bool(getattr(ramp_audit, "reconciliation_ok", True)) if ramp_audit is not None else True
+        ),
+        "ratio_version_count": (
+            int(getattr(ramp_audit, "ratio_version_count", 1)) if ramp_audit is not None else 1
+        ),
     }
     audit_checksum = hashlib.sha256(
         json.dumps(checksum_payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
@@ -182,4 +205,7 @@ def synthesize_verdict(
         reconciliation=reconciliation,
         audit_checksum=audit_checksum,
         summary=summary,
+        ramp_reconciliation=(
+            ramp_audit.to_dict() if ramp_audit is not None and hasattr(ramp_audit, "to_dict") else None
+        ),
     )

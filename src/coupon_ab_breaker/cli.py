@@ -16,6 +16,8 @@ from coupon_ab_breaker.exp_verdict import ExpVerdictService
 from coupon_ab_breaker.layer_topology import LayerTopologyService
 from coupon_ab_breaker.mutex_arbiter import MutexArbiterService, TrafficContext
 from coupon_ab_breaker.ortho_hasher import OrthoHasherService
+from coupon_ab_breaker.ramp_rollout import RampRolloutService
+from coupon_ab_breaker.ramp_rollout.demo import run_ramp_demo
 from coupon_ab_breaker.srm_watchdog import SRMWatchdogService
 
 
@@ -170,6 +172,23 @@ def build_parser() -> argparse.ArgumentParser:
 
     sub.add_parser("demo", help="Run baseline orthogonal split, SRM trip, and IPS debiasing demo")
     sub.add_parser("degraded", help="Run dirty/degraded zero-conversion and rule-conflict checks")
+    sub.add_parser(
+        "ramp-demo",
+        help="Run versioned 10%%->50%%->80%% ramp with switch receipts and cohort SRM",
+    )
+
+    ramp_versions_p = sub.add_parser("ramp-versions", help="List immutable ratio versions for a layer")
+    ramp_versions_p.add_argument("--layer", required=True, help="Target layer_id")
+    ramp_versions_p.add_argument("--db", default=argparse.SUPPRESS, help="SQLite DB path (overrides top-level --db)")
+
+    ramp_srm_p = sub.add_parser("ramp-srm", help="Run cohort/version-stratified SRM for a layer")
+    ramp_srm_p.add_argument("--layer", required=True, help="Target layer_id")
+    ramp_srm_p.add_argument("--source", choices=["cohort", "events"], default="cohort")
+    ramp_srm_p.add_argument("--db", default=argparse.SUPPRESS, help="SQLite DB path (overrides top-level --db)")
+
+    ramp_recon_p = sub.add_parser("ramp-reconcile", help="Reconcile ramp versions, receipts, switches, verdicts")
+    ramp_recon_p.add_argument("--layer", required=True, help="Target layer_id")
+    ramp_recon_p.add_argument("--db", default=argparse.SUPPRESS, help="SQLite DB path (overrides top-level --db)")
 
     assign_p = sub.add_parser("assign", help="Assign a user to an orthogonal layer")
     assign_p.add_argument("--layer", required=True, help="Target layer_id")
@@ -209,6 +228,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.command == "degraded":
         print(json.dumps(run_degraded(args.db or ":memory:"), ensure_ascii=False, indent=2))
         return 0
+    if args.command == "ramp-demo":
+        print(json.dumps(run_ramp_demo(args.db or ":memory:"), ensure_ascii=False, indent=2))
+        return 0
 
     policy = load_policy()
     store = ExperimentStore(args.db or os.environ.get("COUPON_AB_DB_PATH", ":memory:"))
@@ -218,8 +240,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             _load_scenario_into_store(store, Path(seed_path), policy)
 
         if args.command == "assign":
-            arbiter = MutexArbiterService(store, policy=policy)
-            receipt = arbiter.assign_traffic(
+            ramp = RampRolloutService(store, policy=policy)
+            outcome = ramp.assign_cohort(
                 TrafficContext(
                     request_id=args.request_id,
                     user_id=args.user,
@@ -229,7 +251,39 @@ def main(argv: Sequence[str] | None = None) -> int:
                     crowd_tags=tuple(args.crowd),
                 )
             )
-            print(json.dumps(receipt.to_dict(), ensure_ascii=False, indent=2))
+            # Keep the historical flat receipt output contract for CLI consumers.
+            print(json.dumps(outcome.receipt.to_dict(), ensure_ascii=False, indent=2))
+            return 0
+
+        if args.command == "ramp-versions":
+            ramp = RampRolloutService(store, policy=policy)
+            print(
+                json.dumps(
+                    {
+                        "layer_id": args.layer,
+                        "versions": [snap.to_dict() for snap in ramp.list_ratio_versions(args.layer)],
+                    },
+                    ensure_ascii=False,
+                    indent=2,
+                )
+            )
+            return 0
+
+        if args.command == "ramp-srm":
+            ramp = RampRolloutService(store, policy=policy)
+            if args.source == "events":
+                report = ramp.evaluate_version_aware_event_srm(args.layer)
+                payload: dict[str, Any] = {"srm": report.to_dict()}
+            else:
+                report = ramp.evaluate_cohort_srm(args.layer)
+                payload = {"cohort_srm": report.to_dict()}
+            print(json.dumps(payload, ensure_ascii=False, indent=2))
+            return 0
+
+        if args.command == "ramp-reconcile":
+            ramp = RampRolloutService(store, policy=policy)
+            audit = ramp.reconcile_ramp(args.layer)
+            print(json.dumps({"ramp_reconciliation": audit.to_dict()}, ensure_ascii=False, indent=2))
             return 0
 
         if args.command == "evaluate":

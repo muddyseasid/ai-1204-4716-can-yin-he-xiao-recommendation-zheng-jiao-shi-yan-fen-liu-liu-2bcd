@@ -7,6 +7,7 @@ import json
 import os
 import sqlite3
 import threading
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -207,10 +208,143 @@ class ExperimentStore:
                     ips_uplift REAL,
                     reconciliation_ok INTEGER NOT NULL,
                     payload_json TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    validity TEXT NOT NULL DEFAULT 'VALID',
+                    superseded_by_version INTEGER
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_verdicts_layer_version
+                    ON verdict_ledgers(layer_id, topology_version);
+
+                -- M8: immutable per-round ratio (traffic share) versions for gradual ramp.
+                CREATE TABLE IF NOT EXISTS ratio_versions (
+                    layer_id TEXT NOT NULL,
+                    version INTEGER NOT NULL,
+                    experiment_id TEXT NOT NULL,
+                    ramp_round INTEGER,
+                    change_kind TEXT NOT NULL,
+                    reason TEXT NOT NULL,
+                    salt TEXT NOT NULL,
+                    topology_hash TEXT NOT NULL,
+                    total_buckets INTEGER NOT NULL,
+                    weights_json TEXT NOT NULL,
+                    allocations_json TEXT NOT NULL,
+                    effective_ts INTEGER NOT NULL,
+                    published_at TEXT NOT NULL,
+                    parent_version INTEGER,
+                    note TEXT NOT NULL DEFAULT '',
+                    PRIMARY KEY (layer_id, version)
+                );
+
+                -- M8: one enrollment cohort per user per layer; pins the ratio version
+                -- that governed the user's first assignment (入组时配比).
+                CREATE TABLE IF NOT EXISTS user_cohorts (
+                    cohort_id TEXT PRIMARY KEY,
+                    layer_id TEXT NOT NULL,
+                    experiment_id TEXT NOT NULL,
+                    user_id TEXT NOT NULL,
+                    enrolled_at INTEGER NOT NULL,
+                    enrollment_ratio_version INTEGER NOT NULL,
+                    enrollment_variant TEXT NOT NULL,
+                    bucket_id INTEGER NOT NULL,
+                    first_request_id TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    UNIQUE(layer_id, user_id)
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_cohorts_layer_version
+                    ON user_cohorts(layer_id, enrollment_ratio_version);
+
+                -- M8: explicit receipts for ratio-driven group switches with timestamps.
+                CREATE TABLE IF NOT EXISTS group_switch_receipts (
+                    switch_id TEXT PRIMARY KEY,
+                    receipt_id TEXT NOT NULL,
+                    request_id TEXT NOT NULL,
+                    layer_id TEXT NOT NULL,
+                    experiment_id TEXT NOT NULL,
+                    user_id TEXT NOT NULL,
+                    from_variant TEXT NOT NULL,
+                    to_variant TEXT NOT NULL,
+                    from_ratio_version INTEGER NOT NULL,
+                    to_ratio_version INTEGER NOT NULL,
+                    bucket_id INTEGER NOT NULL,
+                    switch_ts INTEGER NOT NULL,
+                    switch_at TEXT NOT NULL,
+                    ratio_effective_ts INTEGER,
+                    served_variant TEXT NOT NULL,
+                    breaker_state TEXT NOT NULL,
+                    breaker_version INTEGER NOT NULL,
+                    forced_control_fallback INTEGER NOT NULL,
+                    matched_rule_id TEXT,
+                    reason_code TEXT NOT NULL,
                     created_at TEXT NOT NULL
                 );
+
+                CREATE INDEX IF NOT EXISTS idx_switches_layer_user
+                    ON group_switch_receipts(layer_id, user_id);
+
+                -- M8: latest ratio-governed arm state per user per layer.
+                CREATE TABLE IF NOT EXISTS user_arm_states (
+                    layer_id TEXT NOT NULL,
+                    user_id TEXT NOT NULL,
+                    current_variant TEXT NOT NULL,
+                    current_ratio_version INTEGER NOT NULL,
+                    segment_start_ts INTEGER NOT NULL,
+                    last_switch_id TEXT,
+                    last_receipt_id TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY (layer_id, user_id)
+                );
+
+                -- M8: half-open arm membership segments [start_ts, end_ts) used to
+                -- attribute pre-switch exposures/redemptions to the previous arm.
+                CREATE TABLE IF NOT EXISTS arm_segments (
+                    segment_id TEXT PRIMARY KEY,
+                    layer_id TEXT NOT NULL,
+                    experiment_id TEXT NOT NULL,
+                    user_id TEXT NOT NULL,
+                    variant_id TEXT NOT NULL,
+                    ratio_version INTEGER NOT NULL,
+                    start_ts INTEGER NOT NULL,
+                    end_ts INTEGER,
+                    source_switch_id TEXT,
+                    created_at TEXT NOT NULL
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_segments_layer_user_ts
+                    ON arm_segments(layer_id, user_id, start_ts);
                 """
             )
+            self._conn.commit()
+            self._migrate_columns()
+
+    def _migrate_columns(self) -> None:
+        """Add columns introduced after the initial snapshot to pre-existing DB files."""
+        with self._lock:
+            receipt_cols = {
+                str(r["name"])
+                for r in self._conn.execute("PRAGMA table_info(assignment_receipts)").fetchall()
+            }
+            if "assigned_ts" not in receipt_cols:
+                self._conn.execute(
+                    "ALTER TABLE assignment_receipts ADD COLUMN assigned_ts INTEGER"
+                )
+            if "request_ts" not in receipt_cols:
+                self._conn.execute(
+                    "ALTER TABLE assignment_receipts ADD COLUMN request_ts INTEGER"
+                )
+            verdict_cols = {
+                str(r["name"])
+                for r in self._conn.execute("PRAGMA table_info(verdict_ledgers)").fetchall()
+            }
+            if "validity" not in verdict_cols:
+                self._conn.execute(
+                    "ALTER TABLE verdict_ledgers ADD COLUMN validity TEXT NOT NULL DEFAULT 'VALID'"
+                )
+            if "superseded_by_version" not in verdict_cols:
+                self._conn.execute(
+                    "ALTER TABLE verdict_ledgers ADD COLUMN superseded_by_version INTEGER"
+                )
             self._conn.commit()
 
     @property
@@ -293,6 +427,48 @@ class ExperimentStore:
                     new_version,
                     topology_hash,
                     now,
+                ),
+            )
+            # Every topology/ratio version leaves an immutable ratio snapshot (M8 TRAP-57).
+            # RampPublishService enriches this row with round/reason/explicit effective_ts;
+            # the auto snapshot keeps the history complete even for plain layer updates.
+            primary_exp = str(allocations[0].get("experiment_id", layer_id)) if allocations else layer_id
+            auto_effective_ts = (
+                int(experiment_start_ts) if new_version == 1 else int(time.time())
+            )
+            self._conn.execute(
+                """
+                INSERT OR REPLACE INTO ratio_versions (
+                    layer_id, version, experiment_id, ramp_round, change_kind, reason,
+                    salt, topology_hash, total_buckets, weights_json, allocations_json,
+                    effective_ts, published_at, parent_version, note
+                ) VALUES (?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '')
+                """,
+                (
+                    layer_id,
+                    new_version,
+                    primary_exp,
+                    "INITIAL" if new_version == 1 else "RATIO_UPDATE",
+                    "layer_registered",
+                    salt,
+                    topology_hash,
+                    int(total_buckets),
+                    json.dumps(
+                        [
+                            {
+                                "experiment_id": str(item.get("experiment_id", primary_exp)),
+                                "variant_id": str(item["variant_id"]),
+                                "weight": float(item.get("target_ratio", 0.0)),
+                                "is_control": bool(item.get("is_control", False)),
+                            }
+                            for item in allocations
+                        ],
+                        ensure_ascii=False,
+                    ),
+                    json.dumps(allocations, ensure_ascii=False),
+                    auto_effective_ts,
+                    now,
+                    None if new_version == 1 else new_version - 1,
                 ),
             )
             self._conn.execute(
@@ -574,14 +750,25 @@ class ExperimentStore:
 
     def record_assignment_receipt(self, receipt: dict[str, Any]) -> None:
         with self._lock:
+            assigned_iso = str(receipt.get("assigned_at", utc_now_iso()))
+            assigned_ts = receipt.get("assigned_ts")
+            if assigned_ts is None and receipt.get("request_ts") is not None:
+                assigned_ts = int(receipt["request_ts"])
+            if assigned_ts is None:
+                try:
+                    assigned_ts = int(
+                        datetime.strptime(assigned_iso.replace("Z", "+00:00"), "%Y-%m-%dT%H:%M:%S%z").timestamp()
+                    )
+                except ValueError:
+                    assigned_ts = int(time.time())
             self._conn.execute(
                 """
                 INSERT OR REPLACE INTO assignment_receipts (
                     receipt_id, request_id, user_id, layer_id, experiment_id,
                     variant_id, bucket_id, topology_version, topology_hash,
                     breaker_state, breaker_version, forced_control_fallback,
-                    matched_rule_id, reason_code, assigned_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    matched_rule_id, reason_code, assigned_at, assigned_ts, request_ts
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     str(receipt["receipt_id"]),
@@ -598,7 +785,9 @@ class ExperimentStore:
                     1 if receipt.get("forced_control_fallback") else 0,
                     receipt.get("matched_rule_id"),
                     str(receipt["reason_code"]),
-                    str(receipt.get("assigned_at", utc_now_iso())),
+                    assigned_iso,
+                    int(assigned_ts),
+                    int(receipt["request_ts"]) if receipt.get("request_ts") is not None else None,
                 ),
             )
             self._conn.commit()
@@ -611,7 +800,7 @@ class ExperimentStore:
         if experiment_id is not None:
             query += " AND experiment_id = ?"
             params.append(experiment_id)
-        query += " ORDER BY assigned_at ASC, receipt_id ASC"
+        query += " ORDER BY COALESCE(assigned_ts, 0) ASC, assigned_at ASC, receipt_id ASC"
         with self._lock:
             rows = self._conn.execute(query, params).fetchall()
             return [
@@ -631,6 +820,8 @@ class ExperimentStore:
                     "matched_rule_id": r["matched_rule_id"],
                     "reason_code": r["reason_code"],
                     "assigned_at": r["assigned_at"],
+                    "assigned_ts": int(r["assigned_ts"]) if r["assigned_ts"] is not None else None,
+                    "request_ts": int(r["request_ts"]) if r["request_ts"] is not None else None,
                 }
                 for r in rows
             ]
@@ -642,8 +833,9 @@ class ExperimentStore:
                 INSERT OR REPLACE INTO verdict_ledgers (
                     verdict_id, layer_id, experiment_id, topology_version,
                     breaker_version, breaker_state, decision, srm_status,
-                    cuped_uplift, ips_uplift, reconciliation_ok, payload_json, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    cuped_uplift, ips_uplift, reconciliation_ok, payload_json,
+                    created_at, validity, superseded_by_version
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     str(ledger["verdict_id"]),
@@ -659,12 +851,14 @@ class ExperimentStore:
                     1 if ledger.get("reconciliation_ok") else 0,
                     json.dumps(ledger, ensure_ascii=False),
                     str(ledger.get("created_at", utc_now_iso())),
+                    str(ledger.get("validity", "VALID")),
+                    ledger.get("superseded_by_version"),
                 ),
             )
             self._conn.commit()
 
     def list_verdict_ledgers(self, layer_id: str | None = None) -> list[dict[str, Any]]:
-        query = "SELECT payload_json FROM verdict_ledgers"
+        query = "SELECT payload_json, validity, superseded_by_version FROM verdict_ledgers"
         params: list[Any] = []
         if layer_id is not None:
             query += " WHERE layer_id = ?"
@@ -672,4 +866,356 @@ class ExperimentStore:
         query += " ORDER BY created_at ASC, verdict_id ASC"
         with self._lock:
             rows = self._conn.execute(query, params).fetchall()
-            return [json.loads(r["payload_json"]) for r in rows]
+            result: list[dict[str, Any]] = []
+            for r in rows:
+                payload = json.loads(r["payload_json"])
+                payload["validity"] = str(r["validity"] or "VALID")
+                payload["superseded_by_version"] = (
+                    int(r["superseded_by_version"])
+                    if r["superseded_by_version"] is not None
+                    else None
+                )
+                result.append(payload)
+            return result
+
+    def mark_verdicts_superseded(self, layer_id: str, new_version: int) -> int:
+        """Invalidate every still-valid verdict issued against an older ratio version (TRAP-57)."""
+        with self._lock:
+            cur = self._conn.execute(
+                """
+                UPDATE verdict_ledgers
+                   SET validity = 'SUPERSEDED',
+                       superseded_by_version = ?
+                 WHERE layer_id = ?
+                   AND topology_version < ?
+                   AND validity = 'VALID'
+                """,
+                (int(new_version), layer_id, int(new_version)),
+            )
+            self._conn.commit()
+            return int(cur.rowcount or 0)
+
+    # ------------------------------------------------------------------ M8 ramp
+
+    def save_ratio_version_snapshot(self, snapshot: dict[str, Any]) -> None:
+        """Persist one immutable ratio-version snapshot (INSERT OR REPLACE by layer+version)."""
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT OR REPLACE INTO ratio_versions (
+                    layer_id, version, experiment_id, ramp_round, change_kind, reason,
+                    salt, topology_hash, total_buckets, weights_json, allocations_json,
+                    effective_ts, published_at, parent_version, note
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    str(snapshot["layer_id"]),
+                    int(snapshot["version"]),
+                    str(snapshot.get("experiment_id", snapshot["layer_id"])),
+                    snapshot.get("ramp_round"),
+                    str(snapshot.get("change_kind", "RATIO_UPDATE")),
+                    str(snapshot.get("reason", "RAMP_PUBLISH")),
+                    str(snapshot["salt"]),
+                    str(snapshot["topology_hash"]),
+                    int(snapshot["total_buckets"]),
+                    json.dumps(snapshot.get("weights", []), ensure_ascii=False),
+                    json.dumps(snapshot.get("allocations", []), ensure_ascii=False),
+                    int(snapshot["effective_ts"]),
+                    str(snapshot.get("published_at", utc_now_iso())),
+                    snapshot.get("parent_version"),
+                    str(snapshot.get("note", "")),
+                ),
+            )
+            self._conn.commit()
+
+    def get_ratio_version(self, layer_id: str, version: int) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM ratio_versions WHERE layer_id = ? AND version = ?",
+                (layer_id, int(version)),
+            ).fetchone()
+            return self._ratio_version_row_to_dict(row) if row is not None else None
+
+    def list_ratio_versions(self, layer_id: str) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM ratio_versions WHERE layer_id = ? ORDER BY version ASC",
+                (layer_id,),
+            ).fetchall()
+            return [self._ratio_version_row_to_dict(r) for r in rows]
+
+    @staticmethod
+    def _ratio_version_row_to_dict(row: sqlite3.Row) -> dict[str, Any]:
+        return {
+            "layer_id": row["layer_id"],
+            "version": int(row["version"]),
+            "experiment_id": row["experiment_id"],
+            "ramp_round": int(row["ramp_round"]) if row["ramp_round"] is not None else None,
+            "change_kind": row["change_kind"],
+            "reason": row["reason"],
+            "salt": row["salt"],
+            "topology_hash": row["topology_hash"],
+            "total_buckets": int(row["total_buckets"]),
+            "weights": json.loads(row["weights_json"]),
+            "allocations": json.loads(row["allocations_json"]),
+            "effective_ts": int(row["effective_ts"]),
+            "published_at": row["published_at"],
+            "parent_version": int(row["parent_version"]) if row["parent_version"] is not None else None,
+            "note": row["note"],
+        }
+
+    def save_cohort(self, cohort: dict[str, Any]) -> None:
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO user_cohorts (
+                    cohort_id, layer_id, experiment_id, user_id, enrolled_at,
+                    enrollment_ratio_version, enrollment_variant, bucket_id,
+                    first_request_id, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(layer_id, user_id) DO UPDATE SET
+                    cohort_id = excluded.cohort_id,
+                    experiment_id = excluded.experiment_id,
+                    enrolled_at = excluded.enrolled_at,
+                    enrollment_ratio_version = excluded.enrollment_ratio_version,
+                    enrollment_variant = excluded.enrollment_variant,
+                    bucket_id = excluded.bucket_id,
+                    first_request_id = excluded.first_request_id
+                """,
+                (
+                    str(cohort["cohort_id"]),
+                    str(cohort["layer_id"]),
+                    str(cohort["experiment_id"]),
+                    str(cohort["user_id"]),
+                    int(cohort["enrolled_at"]),
+                    int(cohort["enrollment_ratio_version"]),
+                    str(cohort["enrollment_variant"]),
+                    int(cohort["bucket_id"]),
+                    str(cohort["first_request_id"]),
+                    str(cohort.get("created_at", utc_now_iso())),
+                ),
+            )
+            self._conn.commit()
+
+    def get_cohort(self, layer_id: str, user_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM user_cohorts WHERE layer_id = ? AND user_id = ?",
+                (layer_id, user_id),
+            ).fetchone()
+            return self._cohort_row_to_dict(row) if row is not None else None
+
+    def list_cohorts(self, layer_id: str) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM user_cohorts WHERE layer_id = ? ORDER BY enrolled_at ASC, cohort_id ASC",
+                (layer_id,),
+            ).fetchall()
+            return [self._cohort_row_to_dict(r) for r in rows]
+
+    @staticmethod
+    def _cohort_row_to_dict(row: sqlite3.Row) -> dict[str, Any]:
+        return {
+            "cohort_id": row["cohort_id"],
+            "layer_id": row["layer_id"],
+            "experiment_id": row["experiment_id"],
+            "user_id": row["user_id"],
+            "enrolled_at": int(row["enrolled_at"]),
+            "enrollment_ratio_version": int(row["enrollment_ratio_version"]),
+            "enrollment_variant": row["enrollment_variant"],
+            "bucket_id": int(row["bucket_id"]),
+            "first_request_id": row["first_request_id"],
+            "created_at": row["created_at"],
+        }
+
+    def insert_group_switch(self, switch: dict[str, Any]) -> None:
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT OR IGNORE INTO group_switch_receipts (
+                    switch_id, receipt_id, request_id, layer_id, experiment_id, user_id,
+                    from_variant, to_variant, from_ratio_version, to_ratio_version, bucket_id,
+                    switch_ts, switch_at, ratio_effective_ts, served_variant, breaker_state,
+                    breaker_version, forced_control_fallback, matched_rule_id, reason_code, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    str(switch["switch_id"]),
+                    str(switch["receipt_id"]),
+                    str(switch["request_id"]),
+                    str(switch["layer_id"]),
+                    str(switch["experiment_id"]),
+                    str(switch["user_id"]),
+                    str(switch["from_variant"]),
+                    str(switch["to_variant"]),
+                    int(switch["from_ratio_version"]),
+                    int(switch["to_ratio_version"]),
+                    int(switch["bucket_id"]),
+                    int(switch["switch_ts"]),
+                    str(switch.get("switch_at", utc_now_iso())),
+                    switch.get("ratio_effective_ts"),
+                    str(switch["served_variant"]),
+                    str(switch["breaker_state"]),
+                    int(switch["breaker_version"]),
+                    1 if switch.get("forced_control_fallback") else 0,
+                    switch.get("matched_rule_id"),
+                    str(switch["reason_code"]),
+                    str(switch.get("created_at", utc_now_iso())),
+                ),
+            )
+            self._conn.commit()
+
+    def list_group_switches(
+        self, layer_id: str, user_id: str | None = None
+    ) -> list[dict[str, Any]]:
+        query = "SELECT * FROM group_switch_receipts WHERE layer_id = ?"
+        params: list[Any] = [layer_id]
+        if user_id is not None:
+            query += " AND user_id = ?"
+            params.append(user_id)
+        query += " ORDER BY switch_ts ASC, switch_id ASC"
+        with self._lock:
+            rows = self._conn.execute(query, params).fetchall()
+            return [
+                {
+                    "switch_id": r["switch_id"],
+                    "receipt_id": r["receipt_id"],
+                    "request_id": r["request_id"],
+                    "layer_id": r["layer_id"],
+                    "experiment_id": r["experiment_id"],
+                    "user_id": r["user_id"],
+                    "from_variant": r["from_variant"],
+                    "to_variant": r["to_variant"],
+                    "from_ratio_version": int(r["from_ratio_version"]),
+                    "to_ratio_version": int(r["to_ratio_version"]),
+                    "bucket_id": int(r["bucket_id"]),
+                    "switch_ts": int(r["switch_ts"]),
+                    "switch_at": r["switch_at"],
+                    "ratio_effective_ts": (
+                        int(r["ratio_effective_ts"])
+                        if r["ratio_effective_ts"] is not None
+                        else None
+                    ),
+                    "served_variant": r["served_variant"],
+                    "breaker_state": r["breaker_state"],
+                    "breaker_version": int(r["breaker_version"]),
+                    "forced_control_fallback": bool(r["forced_control_fallback"]),
+                    "matched_rule_id": r["matched_rule_id"],
+                    "reason_code": r["reason_code"],
+                    "created_at": r["created_at"],
+                }
+                for r in rows
+            ]
+
+    def get_user_arm_state(self, layer_id: str, user_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM user_arm_states WHERE layer_id = ? AND user_id = ?",
+                (layer_id, user_id),
+            ).fetchone()
+            if row is None:
+                return None
+            return {
+                "layer_id": row["layer_id"],
+                "user_id": row["user_id"],
+                "current_variant": row["current_variant"],
+                "current_ratio_version": int(row["current_ratio_version"]),
+                "segment_start_ts": int(row["segment_start_ts"]),
+                "last_switch_id": row["last_switch_id"],
+                "last_receipt_id": row["last_receipt_id"],
+                "updated_at": row["updated_at"],
+            }
+
+    def upsert_user_arm_state(self, state: dict[str, Any]) -> None:
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO user_arm_states (
+                    layer_id, user_id, current_variant, current_ratio_version,
+                    segment_start_ts, last_switch_id, last_receipt_id, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(layer_id, user_id) DO UPDATE SET
+                    current_variant = excluded.current_variant,
+                    current_ratio_version = excluded.current_ratio_version,
+                    segment_start_ts = excluded.segment_start_ts,
+                    last_switch_id = excluded.last_switch_id,
+                    last_receipt_id = excluded.last_receipt_id,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    str(state["layer_id"]),
+                    str(state["user_id"]),
+                    str(state["current_variant"]),
+                    int(state["current_ratio_version"]),
+                    int(state["segment_start_ts"]),
+                    state.get("last_switch_id"),
+                    str(state["last_receipt_id"]),
+                    str(state.get("updated_at", utc_now_iso())),
+                ),
+            )
+            self._conn.commit()
+
+    def insert_arm_segment(self, segment: dict[str, Any]) -> None:
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT OR IGNORE INTO arm_segments (
+                    segment_id, layer_id, experiment_id, user_id, variant_id,
+                    ratio_version, start_ts, end_ts, source_switch_id, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    str(segment["segment_id"]),
+                    str(segment["layer_id"]),
+                    str(segment["experiment_id"]),
+                    str(segment["user_id"]),
+                    str(segment["variant_id"]),
+                    int(segment["ratio_version"]),
+                    int(segment["start_ts"]),
+                    segment.get("end_ts"),
+                    segment.get("source_switch_id"),
+                    str(segment.get("created_at", utc_now_iso())),
+                ),
+            )
+            self._conn.commit()
+
+    def close_open_arm_segments(
+        self, layer_id: str, user_id: str, end_ts: int
+    ) -> int:
+        with self._lock:
+            cur = self._conn.execute(
+                """
+                UPDATE arm_segments SET end_ts = ?
+                 WHERE layer_id = ? AND user_id = ? AND end_ts IS NULL
+                """,
+                (int(end_ts), layer_id, user_id),
+            )
+            self._conn.commit()
+            return int(cur.rowcount or 0)
+
+    def list_arm_segments(
+        self, layer_id: str, user_id: str | None = None
+    ) -> list[dict[str, Any]]:
+        query = "SELECT * FROM arm_segments WHERE layer_id = ?"
+        params: list[Any] = [layer_id]
+        if user_id is not None:
+            query += " AND user_id = ?"
+            params.append(user_id)
+        query += " ORDER BY user_id ASC, start_ts ASC, segment_id ASC"
+        with self._lock:
+            rows = self._conn.execute(query, params).fetchall()
+            return [
+                {
+                    "segment_id": r["segment_id"],
+                    "layer_id": r["layer_id"],
+                    "experiment_id": r["experiment_id"],
+                    "user_id": r["user_id"],
+                    "variant_id": r["variant_id"],
+                    "ratio_version": int(r["ratio_version"]),
+                    "start_ts": int(r["start_ts"]),
+                    "end_ts": int(r["end_ts"]) if r["end_ts"] is not None else None,
+                    "source_switch_id": r["source_switch_id"],
+                    "created_at": r["created_at"],
+                }
+                for r in rows
+            ]
