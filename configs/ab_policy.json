@@ -1,0 +1,19 @@
+{
+  "total_buckets": 10000,
+  "srm_alpha": 0.001,
+  "min_sample_for_srm": 100,
+  "max_redemption_drop_relative": 0.05,
+  "min_ips_propensity": 0.05,
+  "max_ips_weight": 20.0,
+  "default_attribution_window_seconds": 86400,
+  "breaker_cooldown_seconds": 1800,
+  "default_control_variant": "control",
+  "rule_priority_order": {
+    "BLACKLIST": 100,
+    "WHITELIST": 80,
+    "GRAYLIST": 60,
+    "MUTEX_DOMAIN": 40,
+    "DEFAULT_TRAFFIC": 10
+  },
+  "orthogonal_independence_alpha": 0.01
+}

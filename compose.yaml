@@ -1,0 +1,23 @@
+services:
+  coupon-ab-breaker:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    ports:
+      - "18216:8000"
+    environment:
+      PYTHONPATH: /app/src
+      COUPON_AB_DB_PATH: /app/data/coupon_ab_breaker.sqlite3
+      COUPON_AB_POLICY_PATH: /app/configs/ab_policy.json
+      COUPON_AB_HOST: 0.0.0.0
+      COUPON_AB_PORT: "8000"
+    volumes:
+      - coupon_ab_state:/app/data
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=2)"]
+      interval: 15s
+      timeout: 3s
+      retries: 3
+
+volumes:
+  coupon_ab_state:

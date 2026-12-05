@@ -1,0 +1,2 @@
+# Python 3.11 standard library only.
+# No third-party packages are required to build, run, or test this project.
